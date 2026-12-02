@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-02
+
 ### Fixed
 
 - cpal: the PipeWire host no longer lists the monitors of outputs as inputs. A sound card's
@@ -148,6 +150,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each backend with and without serde.
 - Added a daily compatibility job that builds against the latest dependency versions.
 
-[Unreleased]: https://github.com/neodsp/audio-host/compare/0.2.0...HEAD
+[Unreleased]: https://github.com/neodsp/audio-host/compare/0.2.1...HEAD
+[0.2.1]: https://github.com/neodsp/audio-host/compare/0.2.0...0.2.1
 [0.2.0]: https://github.com/neodsp/audio-host/compare/0.1.1...0.2.0
 [0.1.1]: https://github.com/neodsp/audio-host/releases/tag/0.1.1

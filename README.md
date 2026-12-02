@@ -39,7 +39,7 @@ running. On Windows WASAPI stays the default, so call `set_api("ASIO")` to use A
 
 ```toml
 [dependencies]
-audio-host = { version = "0.2.0", default-features = false, features = ["cpal-pipewire", "cpal-jack"] }
+audio-host = { version = "0.2.1", default-features = false, features = ["cpal-pipewire", "cpal-jack"] }
 ```
 
 Some hosts need system libraries to build, see `LINUX.md`. ASIO needs LLVM, Visual Studio and
@@ -53,14 +53,14 @@ To use the default backend (`rtaudio`):
 
 ```toml
 [dependencies]
-audio-host = "0.2.0"
+audio-host = "0.2.1"
 ```
 
 To use a specific backend (e.g., `cpal`), disable the default features:
 
 ```toml
 [dependencies]
-audio-host = { version = "0.2.0", default-features = false, features = ["cpal"] }
+audio-host = { version = "0.2.1", default-features = false, features = ["cpal"] }
 ```
 
 ## Usage
