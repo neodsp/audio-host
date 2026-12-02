@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- cpal: the PipeWire host no longer lists the monitors of outputs as inputs. A sound card's
+  input and output often have the same name, and `set_input` opened the monitor, which records
+  what plays instead of the input. Streams of running programs and the second entry of the
+  default output are no longer listed as outputs.
+
 ## [0.2.0] - 2026-11-01
 
 ### Breaking changes
