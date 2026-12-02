@@ -2,7 +2,7 @@ use std::{fmt::Debug, sync::Arc};
 
 use audio_blocks::{AudioBlockMut, Interleaved};
 use cpal::{
-    Stream, StreamConfig, SupportedStreamConfigRange,
+    DeviceDirection, Stream, StreamConfig, SupportedStreamConfigRange,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use rtrb::RingBuffer;
@@ -100,13 +100,13 @@ impl AudioBackend for AudioHost {
     }
 
     fn inputs(&self) -> Vec<DeviceInfo> {
-        device_infos(self.host.input_devices().ok(), |device| {
+        device_infos(self.input_devices().ok(), |device| {
             device.supported_input_configs().ok()
         })
     }
 
     fn outputs(&self) -> Vec<DeviceInfo> {
-        device_infos(self.host.output_devices().ok(), |device| {
+        device_infos(self.output_devices().ok(), |device| {
             device.supported_output_configs().ok()
         })
     }
@@ -134,22 +134,16 @@ impl AudioBackend for AudioHost {
     }
 
     fn set_input(&mut self, input: &str) -> Result<(), Error> {
-        let devices = self
-            .host
-            .input_devices()
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        let device = find_by_name(devices, device_name, input).ok_or(Error::NotFound)?;
+        let device =
+            find_by_name(self.input_devices()?, device_name, input).ok_or(Error::NotFound)?;
 
         self.input_device = Some(device);
         Ok(())
     }
 
     fn set_output(&mut self, output: &str) -> Result<(), Error> {
-        let devices = self
-            .host
-            .output_devices()
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        let device = find_by_name(devices, device_name, output).ok_or(Error::NotFound)?;
+        let device =
+            find_by_name(self.output_devices()?, device_name, output).ok_or(Error::NotFound)?;
 
         self.output_device = Some(device);
         Ok(())
@@ -191,6 +185,32 @@ impl AudioBackend for AudioHost {
 }
 
 impl AudioHost {
+    /// The input devices that [`inputs`](AudioBackend::inputs) lists and
+    /// [`set_input`](AudioBackend::set_input) searches.
+    fn input_devices(&self) -> Result<impl Iterator<Item = cpal::Device>, Error> {
+        let pipewire = is_pipewire(self.host_id);
+        let devices = self
+            .host
+            .input_devices()
+            .map_err(|e| Error::Backend(Box::new(e)))?;
+        Ok(devices.filter(move |device| !pipewire || is_pipewire_input(direction(device))))
+    }
+
+    /// Like [`input_devices`](Self::input_devices), for the outputs.
+    fn output_devices(&self) -> Result<impl Iterator<Item = cpal::Device>, Error> {
+        let pipewire = is_pipewire(self.host_id);
+        let devices = self
+            .host
+            .output_devices()
+            .map_err(|e| Error::Backend(Box::new(e)))?;
+        Ok(devices.filter(move |device| {
+            !pipewire
+                || device
+                    .id()
+                    .is_ok_and(|id| is_pipewire_output(direction(device), id.id()))
+        }))
+    }
+
     /// Checks the request and opens and starts the streams. Stores them only if all of them
     /// started.
     fn open_streams(
@@ -579,6 +599,37 @@ fn error_handler(status: &Arc<StatusTracker>) -> impl FnMut(cpal::Error) + Send 
     }
 }
 
+fn is_pipewire(host_id: cpal::HostId) -> bool {
+    // the variant only exists on Linux with the `cpal-pipewire` feature
+    host_id.name() == "PipeWire"
+}
+
+fn direction(device: &cpal::Device) -> DeviceDirection {
+    device
+        .description()
+        .map_or(DeviceDirection::Unknown, |d| d.direction())
+}
+
+/// Whether to list a PipeWire device as an input. cpal lists the sinks too, as duplex devices
+/// whose input is their monitor, so it records what plays. A sink and a source of one sound
+/// card often have the same name, and selecting it by name would open the monitor.
+///
+/// cpal doesn't tell sinks from real duplex nodes (rare), so those aren't listed either.
+fn is_pipewire_input(direction: DeviceDirection) -> bool {
+    direction == DeviceDirection::Input
+}
+
+/// Whether to list a PipeWire device as an output: the sinks, which cpal lists as duplex
+/// devices, and the default output. The other output-only devices are streams of running
+/// programs, which can't be played on.
+fn is_pipewire_output(direction: DeviceDirection, id: &str) -> bool {
+    match direction {
+        // the default sink is the default output once more
+        DeviceDirection::Duplex => id != "sink_default",
+        _ => id == "output_default",
+    }
+}
+
 /// Lists `devices` with the most f32 channels `configs` reports for each.
 fn device_infos<C: Iterator<Item = SupportedStreamConfigRange>>(
     devices: Option<impl Iterator<Item = cpal::Device>>,
@@ -760,6 +811,28 @@ mod tests {
             SupportedBufferSize::Unknown,
             SampleFormat::I16,
         )
+    }
+
+    #[test]
+    fn pipewire_monitors_are_no_inputs() {
+        assert!(is_pipewire_input(DeviceDirection::Input));
+        // a sink, whose input is its monitor
+        assert!(!is_pipewire_input(DeviceDirection::Duplex));
+    }
+
+    #[test]
+    fn pipewire_outputs_are_sinks_and_the_default() {
+        assert!(is_pipewire_output(
+            DeviceDirection::Duplex,
+            "alsa_output.hw_M4_0"
+        ));
+        assert!(is_pipewire_output(
+            DeviceDirection::Output,
+            "output_default"
+        ));
+        // the default once more, and the stream of a program
+        assert!(!is_pipewire_output(DeviceDirection::Duplex, "sink_default"));
+        assert!(!is_pipewire_output(DeviceDirection::Output, "Firefox"));
     }
 
     #[test]
