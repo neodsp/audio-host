@@ -48,7 +48,7 @@ application built with ASIO.
 
 ```toml
 [dependencies]
-audio-host = { version = "0.2.0", default-features = false, features = ["cpal-asio"] }
+audio-host = { version = "0.2.1", default-features = false, features = ["cpal-asio"] }
 ```
 
 The feature does nothing on other platforms, so the same `Cargo.toml` still builds on Linux and
