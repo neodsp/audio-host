@@ -9,7 +9,7 @@ use rtrb::RingBuffer;
 
 use crate::{
     AudioBackend, Block, BlockMut, Config, DeviceInfo, Error, StatusTracker, StreamError,
-    StreamStatus, find_by_name,
+    StreamStatus, find_by_name, pipewire_split,
 };
 
 // cpal makes its hosts, devices and streams `Send` on every platform, and the docs promise
@@ -28,6 +28,11 @@ const _: () = {
 /// For some errors cpal doesn't say whether the stream stopped (it depends on the host).
 /// [`status`](AudioBackend::status) ignores them, so a stream that dies after one goes silent
 /// but keeps `running` set. Restart it with `start`.
+///
+/// On PipeWire, a split device (a sink or source PipeWire makes from some channels of a sound
+/// card, e.g. "Line1" from outputs 1 and 2 of an audio interface) is opened on the card's
+/// hardware node, using only its channels of it. Through the split device, input and output run
+/// apart for several seconds after the stream starts, which breaks measurements.
 ///
 /// The streams always use 32-bit float samples, and cpal doesn't convert sample formats.
 /// Devices that only support integer formats (e.g. some raw ALSA `hw:` devices) make `start`
@@ -211,6 +216,53 @@ impl AudioHost {
         }))
     }
 
+    /// What a stream on `device` (with `channels` of its `ranges`) is opened on: the device
+    /// itself, or for a PipeWire split device its hardware node, with only the split device's
+    /// channels of it used. Falls back to the device itself if the hardware node can't take
+    /// the stream.
+    fn target(
+        &self,
+        device: Option<&cpal::Device>,
+        ranges: Vec<SupportedStreamConfigRange>,
+        channels: u16,
+        sample_rate: u32,
+        graph: Option<&pipewire_split::Graph>,
+        input: bool,
+    ) -> Target {
+        let hardware = || {
+            let split = graph?.split(device?.id().ok()?.id())?;
+            let used = split_channels(&split.channels, channels)?;
+            let hw = self
+                .host
+                .devices()
+                .ok()?
+                .find(|d| d.id().is_ok_and(|id| id.id() == split.hw_node))?;
+            let configs = if input {
+                hw.supported_input_configs().map(|c| c.collect())
+            } else {
+                hw.supported_output_configs().map(|c| c.collect())
+            };
+            let hw_ranges = f32_ranges(configs.ok()?).ok()?;
+            if !supports_rate(&hw_ranges, sample_rate)
+                || check_channels(&hw_ranges, split.hw_channels, sample_rate).is_err()
+            {
+                return None;
+            }
+            Some(Target {
+                device: Some(hw),
+                ranges: hw_ranges,
+                channels: split.hw_channels,
+                remap: Some(Remap::new(used, split.hw_channels)),
+            })
+        };
+        hardware().unwrap_or_else(|| Target {
+            device: device.cloned(),
+            ranges,
+            channels,
+            remap: None,
+        })
+    }
+
     /// Checks the request and opens and starts the streams. Stores them only if all of them
     /// started.
     fn open_streams(
@@ -285,11 +337,34 @@ impl AudioHost {
             },
         )?;
 
-        let input_stream_config = stream_config(&input_ranges, num_input_channels, &config);
+        // PipeWire split devices are opened on their hardware node
+        let graph = if is_pipewire(self.host_id) {
+            pipewire_split::query()
+        } else {
+            None
+        };
+        let input = self.target(
+            self.input_device.as_ref().filter(|_| has_input),
+            input_ranges,
+            num_input_channels,
+            config.sample_rate,
+            graph.as_ref(),
+            true,
+        );
+        let output = self.target(
+            self.output_device.as_ref().filter(|_| has_output),
+            output_ranges,
+            num_output_channels,
+            config.sample_rate,
+            graph.as_ref(),
+            false,
+        );
+        let input_stream_config = stream_config(&input.ranges, input.channels, &config);
+        let mut input_remap = input.remap;
 
         // input-only: run the process callback directly in the input stream
         if !has_output {
-            let Some(input_device) = &self.input_device else {
+            let Some(input_device) = &input.device else {
                 unreachable!("checked above");
             };
             let callback_status = self.status.clone();
@@ -302,10 +377,16 @@ impl AudioHost {
                         if !callback_status.is_running() {
                             return;
                         }
-                        let input_block = Block::from_slice(data, num_input_channels);
-                        // empty output block (0 channels, 0 frames), like the other backends
-                        let output_block = BlockMut::from_slice_limited(&mut [], 0, 0, 0, 0);
-                        process_fn(input_block, output_block);
+                        let mut process = |data: &[f32]| {
+                            let input_block = Block::from_slice(data, num_input_channels);
+                            // empty output block (0 channels, 0 frames), like the other backends
+                            let output_block = BlockMut::from_slice_limited(&mut [], 0, 0, 0, 0);
+                            process_fn(input_block, output_block);
+                        };
+                        match &mut input_remap {
+                            Some(remap) => remap.gather(data, process),
+                            None => process(data),
+                        }
                     },
                     error_handler(&self.status),
                     None,
@@ -320,7 +401,8 @@ impl AudioHost {
 
         // with an output, the process callback runs in the output stream and gets the input
         // through a ring buffer
-        let output_stream_config = stream_config(&output_ranges, num_output_channels, &config);
+        let output_stream_config = stream_config(&output.ranges, output.channels, &config);
+        let mut output_remap = output.remap;
 
         let (mut producer, mut input_fifo) = if has_input {
             // in u64, so it can't overflow on 32-bit targets
@@ -361,7 +443,7 @@ impl AudioHost {
         // streams stay local until both are playing, so on any error they are dropped (closed)
         // instead of an input stream being left running
         let mut input_stream = None;
-        if has_input && let Some(input_device) = &self.input_device {
+        if has_input && let Some(input_device) = &input.device {
             let stream = input_device
                 .build_input_stream(
                     input_stream_config,
@@ -370,10 +452,17 @@ impl AudioHost {
                         if !input_status.is_running() {
                             return;
                         }
-                        if let Some(ref mut producer) = producer
-                            && !push_frames(producer, data, num_input_channels)
-                        {
-                            input_status.add_xrun();
+                        let Some(producer) = producer.as_mut() else {
+                            return;
+                        };
+                        let mut push = |data: &[f32]| {
+                            if !push_frames(producer, data, num_input_channels) {
+                                input_status.add_xrun();
+                            }
+                        };
+                        match &mut input_remap {
+                            Some(remap) => remap.gather(data, push),
+                            None => push(data),
                         }
                     },
                     error_handler(&self.status),
@@ -384,7 +473,7 @@ impl AudioHost {
         }
 
         let mut output_stream = None;
-        if let Some(output_device) = &self.output_device {
+        if let Some(output_device) = &output.device {
             let mut input_block = if has_input {
                 Interleaved::new(num_input_channels, config.num_frames)
             } else {
@@ -401,15 +490,21 @@ impl AudioHost {
                             data.fill(0.0);
                             return;
                         }
-                        process_output(
-                            data,
-                            num_output_channels,
-                            max_chunk_samples,
-                            input_fifo.as_mut(),
-                            &mut input_block,
-                            &output_status,
-                            &mut process_fn,
-                        );
+                        let mut process = |data: &mut [f32]| {
+                            process_output(
+                                data,
+                                num_output_channels,
+                                max_chunk_samples,
+                                input_fifo.as_mut(),
+                                &mut input_block,
+                                &output_status,
+                                &mut process_fn,
+                            );
+                        };
+                        match &mut output_remap {
+                            Some(remap) => remap.scatter(data, process),
+                            None => process(data),
+                        }
                     },
                     error_handler(&self.status),
                     None,
@@ -424,6 +519,91 @@ impl AudioHost {
         self.input_stream = input_stream;
         self.output_stream = output_stream;
         Ok(())
+    }
+}
+
+/// The channels of a split device's hardware node that a stream with `channels` channels uses,
+/// in its order: the first `channels` of the split device's, or like PipeWire would remix a
+/// mono split device (e.g. the 2 channels of cpal's default input), its channel on every one.
+/// `None` if PipeWire would remix it otherwise.
+fn split_channels(split: &[usize], channels: u16) -> Option<Vec<usize>> {
+    let channels = usize::from(channels);
+    match split {
+        [mono] => Some(vec![*mono; channels]),
+        _ => split.get(..channels).map(<[usize]>::to_vec),
+    }
+}
+
+/// The device a stream is opened on, see [`AudioHost::target`].
+struct Target {
+    device: Option<cpal::Device>,
+    ranges: Vec<SupportedStreamConfigRange>,
+    /// The stream's channel count, on `device`.
+    channels: u16,
+    /// Which of the stream's channels the caller's are, if not all of them.
+    remap: Option<Remap>,
+}
+
+/// Frames [`Remap`] handles at once. Larger callbacks are handled in pieces.
+const REMAP_FRAMES: usize = 8192;
+
+/// Passes only some channels of a stream on to the caller, e.g. a PipeWire split device's
+/// channels of its hardware node. Real-time safe after [`new`](Self::new).
+struct Remap {
+    /// The stream's channel count.
+    stream_channels: usize,
+    /// For each of the caller's channels, its channel in the stream.
+    channels: Box<[usize]>,
+    /// The caller's channels, interleaved.
+    scratch: Box<[f32]>,
+}
+
+impl Remap {
+    fn new(channels: Vec<usize>, stream_channels: u16) -> Self {
+        let scratch = vec![0.0; REMAP_FRAMES * channels.len()].into_boxed_slice();
+        Self {
+            stream_channels: usize::from(stream_channels),
+            channels: channels.into_boxed_slice(),
+            scratch,
+        }
+    }
+
+    /// Calls `f` with the caller's channels of the interleaved stream input `data`.
+    fn gather(&mut self, data: &[f32], mut f: impl FnMut(&[f32])) {
+        let num_channels = self.channels.len();
+        for piece in data.chunks(REMAP_FRAMES * self.stream_channels) {
+            let frames = piece.len() / self.stream_channels;
+            let scratch = &mut self.scratch[..frames * num_channels];
+            for (frame, out) in piece
+                .chunks_exact(self.stream_channels)
+                .zip(scratch.chunks_exact_mut(num_channels))
+            {
+                for (sample, &channel) in out.iter_mut().zip(&self.channels) {
+                    *sample = frame[channel];
+                }
+            }
+            f(scratch);
+        }
+    }
+
+    /// Lets `f` fill the caller's channels, and writes them into the interleaved stream
+    /// output `data`. Its other channels are silent.
+    fn scatter(&mut self, data: &mut [f32], mut f: impl FnMut(&mut [f32])) {
+        let num_channels = self.channels.len();
+        for piece in data.chunks_mut(REMAP_FRAMES * self.stream_channels) {
+            let frames = piece.len() / self.stream_channels;
+            let scratch = &mut self.scratch[..frames * num_channels];
+            f(scratch);
+            piece.fill(0.0);
+            for (frame, src) in piece
+                .chunks_exact_mut(self.stream_channels)
+                .zip(scratch.chunks_exact(num_channels))
+            {
+                for (&sample, &channel) in src.iter().zip(&self.channels) {
+                    frame[channel] = sample;
+                }
+            }
+        }
     }
 }
 
@@ -811,6 +991,61 @@ mod tests {
             SupportedBufferSize::Unknown,
             SampleFormat::I16,
         )
+    }
+
+    #[test]
+    fn remap_passes_only_the_split_channels_on() {
+        // mono on the first input of four
+        let mut remap = Remap::new(vec![0], 4);
+        let data: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let mut seen = Vec::new();
+        remap.gather(&data, |d| seen.extend_from_slice(d));
+        assert_eq!(seen, [0.0, 4.0, 8.0]);
+
+        // stereo on outputs 3 and 4: the others are silent
+        let mut remap = Remap::new(vec![2, 3], 4);
+        let mut out = vec![9.0; 8];
+        remap.scatter(&mut out, |d| {
+            assert_eq!(d.len(), 4);
+            d.copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+        });
+        assert_eq!(out, [0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn split_channels_are_used_like_pipewire_remixes_them() {
+        assert_eq!(split_channels(&[2, 3], 2), Some(vec![2, 3]));
+        assert_eq!(split_channels(&[2, 3], 1), Some(vec![2]));
+        // a mono microphone, opened in stereo
+        assert_eq!(split_channels(&[0], 2), Some(vec![0, 0]));
+        // more channels than a stereo split device has
+        assert_eq!(split_channels(&[2, 3], 4), None);
+    }
+
+    #[test]
+    fn remap_handles_large_callbacks_in_pieces() {
+        let mut remap = Remap::new(vec![1], 2);
+        let frames = REMAP_FRAMES * 2 + 5;
+        let data: Vec<f32> = (0..frames * 2).map(|i| i as f32).collect();
+        let mut seen = Vec::new();
+        let mut calls = 0;
+        remap.gather(&data, |d| {
+            calls += 1;
+            seen.extend_from_slice(d);
+        });
+        assert_eq!(calls, 3);
+        let expected: Vec<f32> = (0..frames).map(|f| (2 * f + 1) as f32).collect();
+        assert_eq!(seen, expected);
+
+        let mut out = vec![0.0; frames * 2];
+        let mut next = 0.0;
+        remap.scatter(&mut out, |d| {
+            for s in d {
+                *s = next;
+                next += 1.0;
+            }
+        });
+        assert!(out.chunks(2).enumerate().all(|(f, x)| x == [0.0, f as f32]));
     }
 
     #[test]

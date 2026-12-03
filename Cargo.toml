@@ -18,7 +18,7 @@ name = "audio-host"
 readme = "README.md"
 repository = "https://github.com/neodsp/audio-host"
 rust-version = "1.88"
-version = "0.2.1"
+version = "0.2.2"
 
 [dependencies]
 audio-blocks = "0.7.0"
@@ -30,13 +30,17 @@ cxx-juce = { version = "0.8.0", optional = true }
 rtaudio = { version = "0.8.1", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 
+# finds PipeWire's split devices, see `cpal-pipewire`; the version cpal uses
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
+pipewire = { version = "0.10", optional = true }
+
 [features]
 cpal = ["dep:cpal"]
 # extra cpal hosts, chosen at runtime with `set_api`: asio (Windows), jack (Linux, macOS,
 # Windows), pipewire and pulseaudio (Linux). Each does nothing on other platforms.
 cpal-asio = ["cpal", "cpal/asio"]
 cpal-jack = ["cpal", "cpal/jack"]
-cpal-pipewire = ["cpal", "cpal/pipewire"]
+cpal-pipewire = ["cpal", "cpal/pipewire", "dep:pipewire"]
 cpal-pulseaudio = ["cpal", "cpal/pulseaudio"]
 default = ["rtaudio"]
 juce = ["dep:cxx-juce"]
