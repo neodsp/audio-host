@@ -41,7 +41,7 @@ jobs:
           fi
 
       # `cargo publish` builds the package with the default (rtaudio) backend
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpulse-dev libjack-jackd2-dev
+      - run: .github/scripts/install-linux-deps.sh rtaudio
 
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
