@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-03
+
+### Fixed
+
+- cpal: on PipeWire, streams on a split device (a sink or source PipeWire makes from some
+  channels of a sound card, e.g. "Line1" from outputs 1 and 2 of an audio interface) now run on
+  the card's hardware node, using only the split device's channels of it. Through the split
+  device, the input and output ran up to a few per mille apart for several seconds after a
+  stream started, and the latency changed by tens of milliseconds, which broke measurements
+  that play and record at once. The default devices are split devices on many audio
+  interfaces. The `cpal-pipewire` feature now also depends on the `pipewire` crate.
+
 ## [0.2.1] - 2026-12-03
 
 ### Fixed
@@ -150,7 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each backend with and without serde.
 - Added a daily compatibility job that builds against the latest dependency versions.
 
-[Unreleased]: https://github.com/neodsp/audio-host/compare/0.2.1...HEAD
+[Unreleased]: https://github.com/neodsp/audio-host/compare/0.2.2...HEAD
+[0.2.2]: https://github.com/neodsp/audio-host/compare/0.2.1...0.2.2
 [0.2.1]: https://github.com/neodsp/audio-host/compare/0.2.0...0.2.1
 [0.2.0]: https://github.com/neodsp/audio-host/compare/0.1.1...0.2.0
 [0.1.1]: https://github.com/neodsp/audio-host/releases/tag/0.1.1

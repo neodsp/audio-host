@@ -37,7 +37,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! audio-host = { version = "0.2.1", default-features = false, features = ["cpal-pipewire", "cpal-jack"] }
+//! audio-host = { version = "0.2.2", default-features = false, features = ["cpal-pipewire", "cpal-jack"] }
 //! ```
 //!
 //! Some hosts need system libraries to build, see `LINUX.md`. ASIO needs LLVM, Visual Studio and
@@ -51,14 +51,14 @@
 //!
 //! ```toml
 //! [dependencies]
-//! audio-host = "0.2.1"
+//! audio-host = "0.2.2"
 //! ```
 //!
 //! To use a specific backend (e.g., `cpal`), disable the default features:
 //!
 //! ```toml
 //! [dependencies]
-//! audio-host = { version = "0.2.1", default-features = false, features = ["cpal"] }
+//! audio-host = { version = "0.2.2", default-features = false, features = ["cpal"] }
 //! ```
 //!
 //! ## Usage
@@ -192,6 +192,8 @@ pub mod backend_cpal;
 pub mod backend_juce;
 #[cfg(feature = "rtaudio")]
 pub mod backend_rtaudio;
+#[cfg(feature = "cpal")]
+mod pipewire_split;
 
 #[cfg(feature = "cpal")]
 pub use backend_cpal::AudioHost;
